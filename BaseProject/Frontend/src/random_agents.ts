@@ -1,0 +1,348 @@
+/*
+ * Drawing multiple objects to represent the agents from the Python server
+ * Using the custom Object3D class.
+ *
+ * The scene shows colored cubes.
+ *
+ * Requires running the server from the TC2008B repo:
+ * TC2008B/BaseProject/Backend/agents_server.py
+ *
+ * Gilberto Echeverria
+ * 2026-09-04
+ */
+
+
+'use strict';
+
+import * as twgl from 'twgl-base.js';
+import GUI from 'lil-gui';
+import { M4, V3, type Mat4, type Vec3 } from '../libs/3d-lib';
+import { Scene } from '../libs/scene_multi_shader.js';
+import { randomColor } from '../libs/color.ts';
+import { Object3DProgram } from '../libs/object3d_multi_shader.ts';
+import { Camera3D } from '../libs/camera3d.ts';
+import { cubeFaceColors } from '../libs/shapes.ts';
+import { ObjLoader } from '../libs/obj_loader.js';
+
+// Functions and arrays for the communication with the API
+import { agents, mapObjects, buildingObjects, mapSize, initAgentsModel, update, getAgents, getCityMap } from '../libs/api_connection.js';
+
+// Define the shader code, using GLSL 3.00
+import vsColorGLSL from '../assets/shaders/vs_color.glsl?raw';
+import fsColorGLSL from '../assets/shaders/fs_color.glsl?raw';
+import vsTexGLSL from '../assets/shaders/vs_color_texture.glsl?raw';
+import fsTexGLSL from '../assets/shaders/fs_color_texture.glsl?raw';
+import building1Obj from '../assets/models/BUILDING1.obj?raw';
+import building2Obj from '../assets/models/BUILDING2.obj?raw';
+import building1Tex from '../assets/textures/BUILDING1_cyberpunk_texture.png';
+import building2Tex from '../assets/textures/BUILDING2_cyberpunk_texture.png';
+import carObj from '../assets/models/caliburn_body.obj?raw';
+import wheelObj from '../assets/models/caliburn_wheel.obj?raw';
+import carTex from '../assets/textures/car_texture.png';
+
+// Centers the model in x/z, puts its base at y = 0 and scales it to a 1x1x1 box
+function normalizeModel(arrays: any): void {
+    const data = arrays.a_position.data;
+    const min = [Infinity, Infinity, Infinity];
+    const max = [-Infinity, -Infinity, -Infinity];
+    for (let i = 0; i < data.length; i += 3) {
+        for (let k = 0; k < 3; k++) {
+            min[k] = Math.min(min[k], data[i + k]);
+            max[k] = Math.max(max[k], data[i + k]);
+        }
+    }
+    for (let i = 0; i < data.length; i += 3) {
+        data[i]     = (data[i]     - (min[0] + max[0]) / 2) / (max[0] - min[0]);
+        data[i + 1] = (data[i + 1] - min[1]) / (max[1] - min[1]);
+        data[i + 2] = (data[i + 2] - (min[2] + max[2]) / 2) / (max[2] - min[2]);
+    }
+}
+
+const CAR_SCALE = 0.17; // The model is 5.25 long: this makes it ~0.9 of a cell
+const CAR_CENTER_X = 0.075; // Center of the body along its length
+const WHEEL_RADIUS = 0.351;
+// Position of each wheel in the model
+const WHEELS = [
+    { x:  1.5, y: 0.38, z:  0.92, front: true  },
+    { x:  1.5, y: 0.38, z: -0.92, front: true  },
+    { x: -1.5, y: 0.38, z:  0.92, front: false },
+    { x: -1.5, y: 0.38, z: -0.92, front: false },
+];
+
+class APIConnectionScene extends Scene {
+
+    // Variable for the scene settings
+    settings = {
+        // Speed in degrees
+        rotationSpeed: {
+            x: 10,
+            y: 10,
+            z: 10,
+        },
+        updateDelay: 1000,
+    };
+
+    // Duration of the animation in milliseconds
+    camera: Camera3D;
+    object: Object3DProgram;
+    elapsed: number = 0;
+    running: boolean = true;
+    updating: boolean = false;
+    carState = new WeakMap<Object3DProgram,
+        { yaw: number; travel: number; lastX: number; lastZ: number }>();
+    carTexture!: WebGLTexture;
+
+    constructor(gl: WebGL2RenderingContext) {
+        super(gl, {
+            color: {vs: vsColorGLSL, fs: fsColorGLSL},
+            texture: {vs: vsTexGLSL, fs: fsTexGLSL},
+        });
+
+        this.addBuildingTemplate('building1', building1Obj, building1Tex);
+        this.addBuildingTemplate('building2', building2Obj, building2Tex);
+        this.addCarTemplates();
+
+        // Configure the camera for this scene
+        this.camera = new Camera3D(
+            0,              // ID
+            50,             // Distance to target
+            0,              // Azimut
+            1.0,              // Elevation
+            [0, 0, 0],
+            [17, 0, 16.5]);
+        // Place the camera in a different position, where it can view the scene
+        this.camera.panOffset = [0, 8, 0];
+        // Make the camera respond to keyboard events
+        this.camera.setupControls();
+
+        // Create a base cube object to be replicated in the scene
+        this.object = this.addObject('cube', 'color', cubeFaceColors(0.5), randomColor());
+    }
+
+    prepareObject(object: Object3DProgram, viewProjectionMatrix: Mat4): void {
+        // Get the WebGL context and program info
+
+        // Prepare the vector for translation and scale
+        const v3_tra: Vec3 = object.posArray;
+        const v3_sca: Vec3 = object.scaArray;
+
+        // Create the individual transform matrices
+        const scaMat: Mat4 = M4.scale(v3_sca);
+        const rotXMat: Mat4 = M4.rotationX(object.transforms.rr.x);
+        const rotYMat: Mat4 = M4.rotationY(object.transforms.rr.y);
+        const rotZMat: Mat4 = M4.rotationZ(object.transforms.rr.z);
+        const traMat: Mat4 = M4.translation(v3_tra);
+
+        // Create the composite matrix with all transformations
+        let transforms: Mat4 = M4.identity();
+        transforms = M4.multiply(scaMat, transforms);
+        transforms = M4.multiply(rotXMat, transforms);
+        transforms = M4.multiply(rotYMat, transforms);
+        transforms = M4.multiply(rotZMat, transforms);
+        transforms = M4.multiply(traMat, transforms);
+
+        // Apply the projection to the final matrix for the
+        // World-View-Projection
+        const wvpMat: Mat4 = M4.multiply(viewProjectionMatrix, transforms);
+
+        // The matrix to be used for normal transformations
+        const normalMat = M4.transpose(M4.inverse(transforms));
+
+        let uniforms = {
+            u_world: transforms,
+            u_worldViewProjection: wvpMat,
+            u_worldInverseTransform: normalMat,
+            u_ambientColor: object.color,
+            u_diffuseColor: object.color,
+            u_specularColor: object.color,
+            u_shininess: object.shininess,
+            u_tint: object.color
+        }
+
+        this.drawObject('cube', uniforms);
+    }
+
+    addBuildingTemplate(name: string, objString: string, textureUrl: string): void {
+        const arrays: any = new ObjLoader().loadObj(objString);
+        normalizeModel(arrays);
+        const object = this.addObject(name, 'texture', arrays, [1, 1, 1, 1]);
+        object.texture = twgl.createTexture(this.gl, { flipY: true, src: textureUrl });
+    }
+
+    renderBuildings(viewProjectionMatrix: Mat4): void {
+        const { gl } = this;
+        for (const object of buildingObjects) {
+            let m: Mat4 = M4.identity();
+            m = M4.multiply(M4.scale(object.scaArray), m);
+            m = M4.multiply(M4.rotationY(object.transforms.rr.y), m);
+            m = M4.multiply(M4.translation(object.posArray), m);
+
+            gl.useProgram(object.programInfo.program);
+            twgl.setUniforms(object.programInfo, {
+                u_worldViewProjection: M4.multiply(viewProjectionMatrix, m),
+                u_texture: object.texture,
+            });
+            gl.bindVertexArray(object.vao);
+            twgl.drawBufferInfo(gl, object.bufferInfo);
+        }
+    }
+
+    addCarTemplates(): void {
+        this.carTexture = twgl.createTexture(this.gl, { flipY: true, src: carTex });
+        const models: [string, string][] = [['car_body', carObj], ['car_wheel', wheelObj]];
+        for (const [name, objString] of models) {
+            const arrays: any = new ObjLoader().loadObj(objString);
+            this.addObject(name, 'texture', arrays, [1, 1, 1, 1]);
+        }
+    }
+
+    drawTextured(object: Object3DProgram, world: Mat4, viewProjectionMatrix: Mat4): void {
+        const { gl } = this;
+        twgl.setUniforms(object.programInfo, {
+            u_worldViewProjection: M4.multiply(viewProjectionMatrix, world),
+            u_texture: this.carTexture,
+        });
+        gl.bindVertexArray(object.vao);
+        twgl.drawBufferInfo(gl, object.bufferInfo);
+    }
+
+    // Function to do the actual display of the scene
+    async render(deltaTime: number): Promise<number> {
+        const { gl } = this;
+
+        // Clear the canvas
+        gl.clearColor(0, 0, 0, 1);
+        gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+
+        // Tell webgl to cull faces
+        gl.enable(gl.CULL_FACE);
+        gl.enable(gl.DEPTH_TEST);
+
+        // Scene uniforms
+        const globalUniforms = {
+            u_viewWorldPosition: this.camera.posArray,
+        }
+        // Set the global uniforms for all the programs used
+        for (const [_name, program] of this.programs) {
+            gl.useProgram(program.program);
+            twgl.setUniforms(program, globalUniforms);
+        }
+
+        // Check for camera keys and update the camera position
+        this.camera.checkKeys();
+        const viewProjectionMatrix = this.camera.setupViewProjection(gl);
+
+        this.renderMap(viewProjectionMatrix);
+        this.renderBuildings(viewProjectionMatrix);
+        this.renderAgents(viewProjectionMatrix, deltaTime);
+
+        // Update the scene after the elapsed duration
+        if (this.running && !this.updating && this.elapsed >= this.settings.updateDelay) {
+            this.updating = true;
+            this.running = await update(this, 'cube');
+            this.elapsed = 0;
+            this.updating = false;
+        } else if (!this.updating) {
+            this.elapsed += deltaTime;
+        }
+
+        return 0;
+    }
+
+    renderMap(viewProjectionMatrix: Mat4): void {
+        for (const object of mapObjects) {
+            this.prepareObject(object, viewProjectionMatrix);
+        }
+    }
+
+    renderAgents(viewProjectionMatrix: Mat4, deltaTime: number): void {
+        const { gl } = this;
+        const t = Math.min(this.elapsed / Math.max(this.settings.updateDelay, 1), 1);
+        const wheel = this.getObject('car_wheel');
+        gl.useProgram(this.getProgram('texture').program);
+
+        for (const car of agents) {
+            // Slide from the old cell to the new one
+            const from = car.oldPosArray as unknown as number[];
+            const to = car.transforms.t;
+            const x = from[0] + (to.x - from[0]) * t;
+            const z = from[2] + (to.z - from[2]) * t;
+
+            let state = this.carState.get(car);
+            if (!state) {
+                state = { yaw: car.transforms.rr.y, travel: 0, lastX: x, lastZ: z };
+                this.carState.set(car, state);
+            }
+
+            // Turn smoothly towards the direction of the road (shortest way)
+            let delta = car.transforms.rr.y - state.yaw;
+            delta = Math.atan2(Math.sin(delta), Math.cos(delta));
+            state.yaw += delta * Math.min(1, deltaTime / 200);
+            const steer = Math.max(-0.5, Math.min(0.5, delta));   // front wheels follow the turn
+
+            // Distance rolled: the wheels spin as much as the car moved
+            state.travel += Math.hypot(x - state.lastX, z - state.lastZ);
+            state.lastX = x;
+            state.lastZ = z;
+            const spin = -state.travel / (WHEEL_RADIUS * CAR_SCALE);
+
+            // Car matrix: T(position) * Ry(yaw) * S(scale) * T(-center)
+            let carMat: Mat4 = M4.translation(V3.create(-CAR_CENTER_X, 0, 0));
+            carMat = M4.multiply(M4.scale(V3.create(CAR_SCALE, CAR_SCALE, CAR_SCALE)), carMat);
+            carMat = M4.multiply(M4.rotationY(state.yaw), carMat);
+            carMat = M4.multiply(M4.translation(V3.create(x, 0, z)), carMat);
+            this.drawTextured(car, carMat, viewProjectionMatrix);
+
+            // Each wheel is a child of the car:
+            // carMat * T(wheel position) * Ry(steering) * Rz(spin)
+            for (const w of WHEELS) {
+                let wheelMat: Mat4 = M4.rotationZ(spin);
+                if (w.front) wheelMat = M4.multiply(M4.rotationY(steer), wheelMat);
+                wheelMat = M4.multiply(M4.translation(V3.create(w.x, w.y, w.z)), wheelMat);
+                wheelMat = M4.multiply(carMat, wheelMat);
+                this.drawTextured(wheel, wheelMat, viewProjectionMatrix);
+            }
+        }
+    }
+
+
+    // Setup UI controls to transform the object
+    setupUI() {
+        const gui = new GUI();
+
+        const animFolder = gui.addFolder('Animation:')
+
+        animFolder.add( this.settings, 'updateDelay', 0, 2000)
+    }
+}
+
+/*
+ * Main function to initialize the WebGL context, create the scene, and set up the UI.
+ */
+async function main(): Promise<number> {
+    const canvas = document.querySelector('canvas');
+    if (!canvas) {
+        throw new Error('No canvas element found in the document');
+    }
+
+    const gl = canvas.getContext('webgl2');
+    if (!gl) {
+        throw new Error('WebGL2 is not supported by this browser');
+    }
+
+    const scene = new APIConnectionScene(gl);
+
+    // Initialize the agents model
+    await initAgentsModel();
+
+    // Get the agents and obstacles
+    await getAgents(scene, 'cube');
+    await getCityMap(scene, 'cube');
+
+    scene.setupUI();
+    scene.draw(0);
+
+    return 0;
+}
+
+main()

@@ -1,0 +1,13 @@
+TRAFFIC SIMULATION SUMMARY
+Updated:              18:46:14
+Step:                 130
+Rerouting enabled:    True
+
+Cars spawned:         283
+Cars arrived:         138
+Cars still on road:   145
+
+Avg travel time:      51.6 steps
+Avg delay:            14.3 steps
+Total reroutes:       1145
+Cars that rerouted:   177% of arrived

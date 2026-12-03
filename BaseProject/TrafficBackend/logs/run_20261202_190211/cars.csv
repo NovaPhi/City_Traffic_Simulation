@@ -1,0 +1,2 @@
+car_id,spawn_step,arrival_step,travel_steps,expected_steps,delay,reroutes,blocked_steps,light_wait_steps,dest_x,dest_z
+1353,6,18,12,10,2,1,2,0,5,3

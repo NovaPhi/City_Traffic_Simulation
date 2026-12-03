@@ -51,7 +51,7 @@ class CityModel(Model):
         # Must come after the counters above: it writes a first summary
         self.metrics = Metrics(self, reroute_enabled=Car.REROUTE_ENABLED)
 
-        with open("city_files/2025_base.txt") as baseFile:
+        with open("city_files/2026_base.txt") as baseFile:
             lines = baseFile.readlines()
             self.width = len(lines[0].strip())
             self.height = len(lines)

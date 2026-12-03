@@ -25,13 +25,15 @@ import { cubeFaceColors } from '../libs/shapes.ts';
 import { ObjLoader } from '../libs/obj_loader.js';
 
 // Functions and arrays for the communication with the API
-import { agents, mapObjects, buildingObjects, mapSize, initAgentsModel, update, getAgents, getCityMap } from '../libs/api_connection.js';
+import { agents, mapObjects, buildingObjects, mapSize, ground, initAgentsModel, update, getAgents, getCityMap, lightTextures, lightSources } from '../libs/api_connection.js';
 
 // Define the shader code, using GLSL 3.00
 import vsColorGLSL from '../assets/shaders/vs_color.glsl?raw';
 import fsColorGLSL from '../assets/shaders/fs_color.glsl?raw';
 import vsTexGLSL from '../assets/shaders/vs_color_texture.glsl?raw';
 import fsTexGLSL from '../assets/shaders/fs_color_texture.glsl?raw';
+import vsSkyGLSL from '../assets/shaders/vs_sky.glsl?raw';
+import fsSkyGLSL from '../assets/shaders/fs_sky.glsl?raw';
 import building1Obj from '../assets/models/BUILDING1.obj?raw';
 import building2Obj from '../assets/models/BUILDING2.obj?raw';
 import building1Tex from '../assets/textures/BUILDING1_cyberpunk_texture.png';
@@ -39,6 +41,16 @@ import building2Tex from '../assets/textures/BUILDING2_cyberpunk_texture.png';
 import carObj from '../assets/models/caliburn_body.obj?raw';
 import wheelObj from '../assets/models/caliburn_wheel.obj?raw';
 import carTex from '../assets/textures/car_texture.png';
+import sevenObj from '../assets/models/sevenEreven.obj?raw';
+import marketObj from '../assets/models/SUpaMarrkat.obj?raw';
+import stripObj from '../assets/models/shtripmarr.obj?raw';
+import sevenTex from '../assets/textures/shop_seven.png';
+import marketTex from '../assets/textures/shop_market.png';
+import stripTex from '../assets/textures/shop_strip.png';
+import lightObj from '../assets/models/light_uv.obj?raw';
+import lightRedTex from '../assets/textures/light_red.png';
+import lightGreenTex from '../assets/textures/light_green.png';
+import skyTex from '../assets/textures/sky.jpg';
 
 // Centers the model in x/z, puts its base at y = 0 and scales it to a 1x1x1 box
 function normalizeModel(arrays: any): void {
@@ -69,6 +81,72 @@ const WHEELS = [
     { x: -1.5, y: 0.38, z: -0.92, front: false },
 ];
 
+type CarPose = { x: number; z: number; yaw: number };
+
+// Point on the curve for a car going prev -> from -> to, with t in [0,1]
+function carPose(st: any, from: number[], to: number[], t: number, fallbackYaw: number): CarPose {
+    const fx = from[0], fz = from[2], tx = to[0], tz = to[2];
+    const moving = fx !== tx || fz !== tz;
+
+    // A new segment started: remember the cell we came from
+    if (moving && (st.fx !== fx || st.fz !== fz || st.tx !== tx || st.tz !== tz)) {
+        if (st.fx !== undefined && (st.fx !== st.tx || st.fz !== st.tz)) {
+            st.px = st.fx; st.pz = st.fz;          // previous cell
+        } else if (st.px === undefined) {
+            st.px = fx; st.pz = fz;                // just spawned: no previous cell
+        }
+        st.fx = fx; st.fz = fz; st.tx = tx; st.tz = tz;
+    }
+    if (!moving) {
+        // Waiting in a cell: stay where the last curve ended
+        return { x: st.cx ?? fx, z: st.cz ?? fz, yaw: st.curYaw ?? fallbackYaw };
+    }
+
+    const sx = (st.px + fx) / 2, sz = (st.pz + fz) / 2;   // start
+    const ex = (fx + tx) / 2,    ez = (fz + tz) / 2;      // end
+    const u = 1 - t;
+    const x = u * u * sx + 2 * u * t * fx + t * t * ex;
+    const z = u * u * sz + 2 * u * t * fz + t * t * ez;
+
+    // Tangent of the curve = direction the car is really moving
+    let dx = 2 * u * (fx - sx) + 2 * t * (ex - fx);
+    let dz = 2 * u * (fz - sz) + 2 * t * (ez - fz);
+    if (dx === 0 && dz === 0) { dx = tx - fx; dz = tz - fz; }
+    const yaw = Math.atan2(-dz, dx);   // same convention as YAW (Right 0, Up -π/2)
+
+    st.cx = x; st.cz = z; st.curYaw = yaw;
+    return { x, z, yaw };
+}
+
+const SKY_RADIUS = 100;
+
+// Unit sphere with texture coordinates for an equirectangular image
+function createSphere(latSteps = 32, lonSteps = 64): twgl.Arrays {
+    const position: number[] = [];
+    const texCoord: number[] = [];
+    const indices: number[] = [];
+    for (let i = 0; i <= latSteps; i++) {
+        const theta = (i / latSteps) * Math.PI; // 0 at the top, PI at the bottom
+        for (let j = 0; j <= lonSteps; j++) {
+            const phi = (j / lonSteps) * 2 * Math.PI;
+            position.push(Math.sin(theta) * Math.cos(phi), Math.cos(theta), Math.sin(theta) * Math.sin(phi));
+            texCoord.push(j / lonSteps, 1 - i / latSteps);
+        }
+    }
+    for (let i = 0; i < latSteps; i++) {
+        for (let j = 0; j < lonSteps; j++) {
+            const a = i * (lonSteps + 1) + j;
+            const b = a + lonSteps + 1;
+            indices.push(a, b, a + 1, a + 1, b, b + 1);
+        }
+    }
+    return {
+        a_position: { numComponents: 3, data: position },
+        a_texCoord: { numComponents: 2, data: texCoord },
+        indices,
+    };
+}
+
 class APIConnectionScene extends Scene {
 
     // Variable for the scene settings
@@ -80,6 +158,9 @@ class APIConnectionScene extends Scene {
             z: 10,
         },
         updateDelay: 1000,
+        ambient: [0.808, 0.839, 0.663],
+        lightRadius: 4.0,
+        lightIntensity: 1.6,
     };
 
     // Duration of the animation in milliseconds
@@ -96,11 +177,17 @@ class APIConnectionScene extends Scene {
         super(gl, {
             color: {vs: vsColorGLSL, fs: fsColorGLSL},
             texture: {vs: vsTexGLSL, fs: fsTexGLSL},
+            sky: { vs: vsSkyGLSL, fs: fsSkyGLSL },
         });
 
         this.addBuildingTemplate('building1', building1Obj, building1Tex);
         this.addBuildingTemplate('building2', building2Obj, building2Tex);
+        this.addBuildingTemplate('shop_seven', sevenObj, sevenTex);
+        this.addBuildingTemplate('shop_market', marketObj, marketTex);
+        this.addBuildingTemplate('shop_strip', stripObj, stripTex);
         this.addCarTemplates();
+        this.addLightTemplate();
+        this.addSky();
 
         // Configure the camera for this scene
         this.camera = new Camera3D(
@@ -169,6 +256,72 @@ class APIConnectionScene extends Scene {
         object.texture = twgl.createTexture(this.gl, { flipY: true, src: textureUrl });
     }
 
+    addLightTemplate(): void {
+        const arrays: any = new ObjLoader().loadObj(lightObj);
+        const object = this.addObject('streetlight', 'texture', arrays, [1, 1, 1, 1]);
+        lightTextures.red = twgl.createTexture(this.gl, { flipY: true, src: lightRedTex });
+        lightTextures.green = twgl.createTexture(this.gl, { flipY: true, src: lightGreenTex });
+        object.texture = lightTextures.red ?? null;
+    }
+
+    addGround(): void {
+        if (!ground.canvas) return;
+        const w = mapSize.width, h = mapSize.height, y = -0.02;
+        const arrays: any = {
+            a_position: { numComponents: 3, data: [-0.5, y, -0.5,  w - 0.5, y, -0.5,  w - 0.5, y, h - 0.5,  -0.5, y, h - 0.5] },
+            a_normal: { numComponents: 3, data: [0, 1, 0,  0, 1, 0,  0, 1, 0,  0, 1, 0] },
+            a_texCoord: { numComponents: 2, data: [0, 0,  1, 0,  1, 1,  0, 1] },
+            indices: [0, 3, 2,  0, 2, 1],
+        };
+        const object = this.addObject('ground', 'texture', arrays, [1, 1, 1, 1]);
+        const { gl } = this;
+        object.texture = twgl.createTexture(gl, {
+            src: ground.canvas,
+            flipY: true,
+            wrapS: gl.CLAMP_TO_EDGE,
+            wrapT: gl.CLAMP_TO_EDGE,
+        });
+        // Sharper road lines when the camera looks at the floor at an angle
+        const ext = gl.getExtension('EXT_texture_filter_anisotropic');
+        if (ext) {
+            gl.bindTexture(gl.TEXTURE_2D, object.texture);
+            gl.texParameterf(gl.TEXTURE_2D, ext.TEXTURE_MAX_ANISOTROPY_EXT, 8);
+        }
+        buildingObjects.push(object); // renderBuildings draws it
+    }
+
+    addSky(): void {
+        const sky = this.addObject('sky', 'sky', createSphere(), [1, 1, 1, 1]);
+        const { gl } = this;
+        sky.texture = twgl.createTexture(gl, {
+            src: skyTex,
+            flipY: true,
+            wrapS: gl.REPEAT,
+            wrapT: gl.CLAMP_TO_EDGE,
+        });
+    }
+
+    renderSky(viewProjectionMatrix: Mat4): void {
+        const { gl } = this;
+        const sky = this.getObject('sky');
+
+        // The sphere follows the camera, so the camera is always inside it
+        let m: Mat4 = M4.scale(V3.create(SKY_RADIUS, SKY_RADIUS, SKY_RADIUS));
+        m = M4.multiply(M4.translation(this.camera.posArray), m);
+
+        gl.useProgram(sky.programInfo.program);
+        twgl.setUniforms(sky.programInfo, {
+            u_worldViewProjection: M4.multiply(viewProjectionMatrix, m),
+            u_texture: sky.texture,
+        });
+        gl.depthMask(false); // the sky never hides anything
+        gl.disable(gl.CULL_FACE); // we see the sphere from the inside
+        gl.bindVertexArray(sky.vao);
+        twgl.drawBufferInfo(gl, sky.bufferInfo);
+        gl.enable(gl.CULL_FACE);
+        gl.depthMask(true);
+    }
+
     renderBuildings(viewProjectionMatrix: Mat4): void {
         const { gl } = this;
         for (const object of buildingObjects) {
@@ -180,6 +333,7 @@ class APIConnectionScene extends Scene {
             gl.useProgram(object.programInfo.program);
             twgl.setUniforms(object.programInfo, {
                 u_worldViewProjection: M4.multiply(viewProjectionMatrix, m),
+                u_world: m,
                 u_texture: object.texture,
             });
             gl.bindVertexArray(object.vao);
@@ -195,11 +349,11 @@ class APIConnectionScene extends Scene {
             this.addObject(name, 'texture', arrays, [1, 1, 1, 1]);
         }
     }
-
     drawTextured(object: Object3DProgram, world: Mat4, viewProjectionMatrix: Mat4): void {
         const { gl } = this;
         twgl.setUniforms(object.programInfo, {
             u_worldViewProjection: M4.multiply(viewProjectionMatrix, world),
+            u_world: world,
             u_texture: this.carTexture,
         });
         gl.bindVertexArray(object.vao);
@@ -221,6 +375,12 @@ class APIConnectionScene extends Scene {
         // Scene uniforms
         const globalUniforms = {
             u_viewWorldPosition: this.camera.posArray,
+            u_ambientLight: this.settings.ambient,
+            u_lightRadius: this.settings.lightRadius,
+            u_lightIntensity: this.settings.lightIntensity,
+            u_lightCount: lightSources.count,
+            u_lightPos: lightSources.pos,
+            u_lightColor: lightSources.color,
         }
         // Set the global uniforms for all the programs used
         for (const [_name, program] of this.programs) {
@@ -231,6 +391,7 @@ class APIConnectionScene extends Scene {
         // Check for camera keys and update the camera position
         this.camera.checkKeys();
         const viewProjectionMatrix = this.camera.setupViewProjection(gl);
+        this.renderSky(viewProjectionMatrix);
 
         this.renderMap(viewProjectionMatrix);
         this.renderBuildings(viewProjectionMatrix);
@@ -262,23 +423,28 @@ class APIConnectionScene extends Scene {
         gl.useProgram(this.getProgram('texture').program);
 
         for (const car of agents) {
-            // Slide from the old cell to the new one
             const from = car.oldPosArray as unknown as number[];
-            const to = car.transforms.t;
-            const x = from[0] + (to.x - from[0]) * t;
-            const z = from[2] + (to.z - from[2]) * t;
+            const toT = car.transforms.t;
+            const to = [toT.x, 0, toT.z];
 
             let state = this.carState.get(car);
             if (!state) {
-                state = { yaw: car.transforms.rr.y, travel: 0, lastX: x, lastZ: z };
+                state = { yaw: car.transforms.rr.y, travel: 0, lastX: from[0], lastZ: from[2] };
                 this.carState.set(car, state);
             }
 
-            // Turn smoothly towards the direction of the road (shortest way)
-            let delta = car.transforms.rr.y - state.yaw;
-            delta = Math.atan2(Math.sin(delta), Math.cos(delta));
-            state.yaw += delta * Math.min(1, deltaTime / 200);
-            const steer = Math.max(-0.5, Math.min(0.5, delta));   // front wheels follow the turn
+            // Position and heading come from the same curve, so the car always
+            // looks where it is going (no more drifting in turns or lane changes)
+            const pose = carPose(state, from, to, t, car.transforms.rr.y);
+            const x = pose.x;
+            const z = pose.z;
+
+            // Front wheels turn according to how fast the heading is changing
+            let dYaw = pose.yaw - state.yaw;
+            dYaw = Math.atan2(Math.sin(dYaw), Math.cos(dYaw));
+            const yawRate = deltaTime > 0 ? dYaw / deltaTime : 0;      // rad per ms
+            const steer = Math.max(-0.5, Math.min(0.5, yawRate * 150));
+            state.yaw = pose.yaw;
 
             // Distance rolled: the wheels spin as much as the car moved
             state.travel += Math.hypot(x - state.lastX, z - state.lastZ);
@@ -313,6 +479,11 @@ class APIConnectionScene extends Scene {
         const animFolder = gui.addFolder('Animation:')
 
         animFolder.add( this.settings, 'updateDelay', 0, 2000)
+
+        const lightFolder = gui.addFolder('Lights');
+        lightFolder.addColor(this.settings, 'ambient').name('Ambient');
+        lightFolder.add(this.settings, 'lightRadius', 1, 10).name('Radius');
+        lightFolder.add(this.settings, 'lightIntensity', 0, 4).name('Intensity');
     }
 }
 
@@ -337,7 +508,8 @@ async function main(): Promise<number> {
 
     // Get the agents and obstacles
     await getAgents(scene, 'cube');
-    await getCityMap(scene, 'cube');
+    await getCityMap(scene);
+    scene.addGround();
 
     scene.setupUI();
     scene.draw(0);

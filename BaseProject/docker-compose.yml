@@ -1,21 +1,23 @@
 services:
   backend:
-    build:
-      # context: ./TrafficBackend
-      context: ./Backend
-      dockerfile: Dockerfile
+    build: ./trafficBackend
     ports:
       - "8585:8585"
     environment:
-      FLASK_HOST: "0.0.0.0"
-      FLASK_PORT: "8585"
-      FLASK_DEBUG: "false"
+      MAP_FILE: city_files/2026_base.txt
+    volumes:
+      # The maps are outside the image: changing the map needs no rebuild
+      - ./trafficBackend/city_files:/app/city_files
+      - ./trafficBackend/logs:/app/logs
 
   frontend:
-    build:
-      context: ./Frontend
-      dockerfile: Dockerfile
+    build: ./frontend
     ports:
       - "5173:5173"
+    environment:
+      CHOKIDAR_USEPOLLING: "true"      # so Vite notices file changes on Windows / Mac
+    volumes:
+      - ./frontend:/app
+      - /app/node_modules              # keeps the container's node_modules
     depends_on:
       - backend

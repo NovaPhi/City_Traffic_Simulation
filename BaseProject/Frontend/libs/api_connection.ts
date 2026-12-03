@@ -24,12 +24,16 @@ export const buildingObjects: Object3DProgram[] = [];
 export const obstacles: Object3DProgram[] = [];
 export const lightObjects = new Map<string, Object3DProgram>();
 export const mapSize = { width: 36, height: 35 };
+// Textures of the traffic light model (red / green), loaded before getCityMap
 export const lightTextures: { red?: WebGLTexture; green?: WebGLTexture } = {};
+// Max point lights sent to the shader
 const MAX_LIGHTS = 64;
+// RGB color emitted by a traffic light, by state
 const LIGHT_COLORS = { green: [0.25, 1.0, 0.45], red: [1.0, 0.12, 0.08] };
 const lightSlot = new Map<string, number>(); 
+// Point lights as flat arrays for the shader: x,y,z and r,g,b per light
 export const lightSources = { count: 0, pos: [] as number[], color: [] as number[] };
-const LIGHT_SCALE = 0.45;   // the model is 3 units tall; a cell is 1 unit
+const LIGHT_SCALE = 0.45; // the model is 3 units tall; a cell is 1 unit
 // Yaw of the car for each direction (the front of the model is +x)
 const YAW: Record<string, number> = {
     Right: 0, Left: Math.PI, Up: -Math.PI / 2, Down: Math.PI / 2,
@@ -79,6 +83,7 @@ export async function getAgents(scene: Scene, name: string) {
         if (!response.ok) return;
         const result = await response.json();
 
+        // Ids present in this response, to detect cars that were removed
         const ids = new Set<string>();
         for (const agent of result.positions) {
             ids.add(agent.id);
@@ -139,14 +144,19 @@ export async function getObstacles(
     }
 }
 
+/*
+ * Asks the server for the state of every traffic light, then swaps the lamp texture and the color of its point light (green / red).
+ */
 export async function updateLights() {
     try {
         const response = await fetch(agent_server_uri + "getTrafficLights");
         const lights = (await response.json()).positions;
         for (const l of lights) {
             const lamp = lightObjects.get(l.id);
+            // Lamp texture follows the state
             if (lamp) lamp.texture = (l.state ? lightTextures.green : lightTextures.red) ?? null;
             const slot = lightSlot.get(l.id);
+            // Same for the color of its point light
             if (slot !== undefined) {
                 lightSources.color.splice(slot * 3, 3, ...(l.state ? LIGHT_COLORS.green : LIGHT_COLORS.red));
             }
@@ -162,6 +172,7 @@ export async function update(scene: Scene, name: string): Promise<boolean> {
         const response = await fetch(agent_server_uri + "update");
         if (response.ok) {
             const result = await response.json();
+            // Lights first and cars last, so both are drawn from the same step
             await updateLights();
             await getAgents(scene, name);
             if (!result.running) console.log("Simulation stopped: no more cars can be added");
@@ -173,7 +184,7 @@ export async function update(scene: Scene, name: string): Promise<boolean> {
     return true;
 }
 
-// Picks a model for a small block: long and thin -> strip mall, otherwise a shop
+// Picks a model for a small block, long and thin = strip mall, otherwise a shop
 function pickShop(w: number, d: number, index: number): string {
     const long = Math.max(w, d), short = Math.min(w, d);
     if (long / short >= 3) return 'shop_strip';
@@ -198,15 +209,19 @@ function shopTransform(model: string, w: number, d: number, index: number):
         : [{ x: d - 0.2, y: h, z: w - 0.2 }, Math.PI / 2 + flip];
 }
 
+// Canvas with the whole floor, built in getCityMap and used as ground texture
 export const ground: { canvas: HTMLCanvasElement | null } = { canvas: null };
 
+// Unit vector (x, z) of each direction; Up is +z
 const DIR_VEC: Record<string, [number, number]> = {
     Right: [1, 0], Left: [-1, 0], Up: [0, 1], Down: [0, -1],
 };
+// Opposite direction, to detect the lane of the other way
 const OPPOSITE: Record<string, string> = {
     Right: 'Left', Left: 'Right', Up: 'Down', Down: 'Up',
 };
 
+// Loads an image and waits until it is ready
 function loadImage(url: string): Promise<HTMLImageElement> {
     return new Promise((resolve, reject) => {
         const img = new Image();
@@ -235,6 +250,7 @@ async function buildGround(roads: any[], lights: any[], width: number, height: n
     const roadAt = new Map<string, string>();
     for (const r of roads) roadAt.set(r.x + ',' + r.z, r.direction);
     for (const l of lights) roadAt.set(l.x + ',' + l.z, l.direction);
+    // Cells with a traffic light (they get a stop line)
     const lightCells = new Set<string>(lights.map((l: any) => l.x + ',' + l.z));
 
     for (const [key, dir] of roadAt) {
@@ -246,10 +262,12 @@ async function buildGround(roads: any[], lights: any[], width: number, height: n
         const h = (x * 7919 + z * 104729) % 9973;
         ctx.drawImage(asphalt, h % 256, (h * 31) % 256, 256, 256, px, py, S, S);
 
+        // Skip cells with an unknown direction
         const vec = DIR_VEC[dir];
         if (!vec) continue;
         const [dx, dz] = vec;
 
+        // Draw in the local frame of the cell, clipped to it
         ctx.save();
         ctx.beginPath();
         ctx.rect(px, py, S, S);
@@ -257,12 +275,14 @@ async function buildGround(roads: any[], lights: any[], width: number, height: n
         ctx.translate(px + S / 2, py + S / 2);
         ctx.rotate(Math.atan2(-dz, dx)); // local +x = driving direction, +y = right side
 
+        // Check both sides of the road: the neighbour decides which marking goes there
         const sides = [
             { sign: 1, n: [dz, -dx] }, // right side
             { sign: -1, n: [-dz, dx] }, // left side
         ];
         for (const side of sides) {
             const neighbour = roadAt.get((x + side.n[0]) + ',' + (z + side.n[1]));
+            // Stripe along the road: `off` from the edge, `th` thick
             const line = (off: number, th: number, color: string) => {
                 ctx.fillStyle = color;
                 ctx.fillRect(-S / 2, side.sign * (S / 2 - off) - th / 2, S, th);
@@ -301,20 +321,25 @@ export async function getCityMap(scene: Scene) {
         const lights = (await get("getTrafficLights")).positions;
         const info = await get("getBuildings");
         const buildings = info.buildings;
+        // Real size of the map (used by the ground and the camera)
         mapSize.width = info.width;
         mapSize.height = info.height;
+        // Paint the whole floor once
         ground.canvas = await buildGround(roads, lights, info.width, info.height);
 
+        // Reset the light sources in case the map is loaded again
         lightSlot.clear();
         lightSources.pos.length = 0;
         lightSources.color.length = 0;
 
-        // Traffic lights: flat tile + a thin tall box that changes color
+        // Traffic lights, flat tile + a thin tall box that changes color
         for (const l of lights) {
             const lamp = scene.duplicateObject("streetlight_" + l.id, 'streetlight');
             lamp.setPosition(l.x, 0, l.z);
+            // Pole yaw from the street direction
             lamp.transforms.rr.y = (l.direction === 'Up' || l.direction === 'Down') ? Math.PI / 2 : 0;
             lamp.transforms.s = { x: LIGHT_SCALE, y: LIGHT_SCALE, z: LIGHT_SCALE };
+            // Initial texture according to the current state
             lamp.texture = (l.state ? lightTextures.green : lightTextures.red) ?? null;
             buildingObjects.push(lamp);
             lightObjects.set(l.id, lamp);

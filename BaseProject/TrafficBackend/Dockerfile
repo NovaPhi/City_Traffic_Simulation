@@ -7,11 +7,6 @@ RUN pip install --no-cache-dir -r requirements.txt
 
 COPY . .
 
+ENV FLASK_HOST=0.0.0.0 FLASK_DEBUG=false PYTHONUNBUFFERED=1
 EXPOSE 8585
-
-ENV FLASK_HOST=0.0.0.0
-ENV FLASK_PORT=8585
-ENV FLASK_DEBUG=false
-ENV PYTHONUNBUFFERED=1
-
 CMD ["python", "city_server.py"]

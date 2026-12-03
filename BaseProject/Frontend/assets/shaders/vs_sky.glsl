@@ -1,4 +1,8 @@
 #version 300 es
+
+// Vertex shader for the sky sphere.
+// The sky has no lighting: it only needs a position and texture coordinates.
+
 in vec4 a_position;
 in vec2 a_texCoord;
 

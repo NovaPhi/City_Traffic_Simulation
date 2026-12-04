@@ -25,7 +25,7 @@ class CityModel(Model):
         SPAWN_RADIUS: moves around each corner where cars can appear.
         MAX_CARS: cap on cars on the road at the same time.
     """
-    SPAWN_INTERVAL = 1
+    SPAWN_INTERVAL = 10
     CARS_PER_STEP = 4
     SPAWN_RADIUS = 1
     MAX_CARS = 10000
@@ -104,10 +104,10 @@ class CityModel(Model):
         self.spawn_points = [p for p in corners if p in self.road_dir]
 
         zone = {}
-        for p in self.spawn_points:
-            for c in self._build_spawn_zone(p, self.SPAWN_RADIUS):
-                zone[c] = True
-        self.spawn_zone = list(zone)
+        # The cells of each corner kept apart, so every corner gets its own car
+        self.spawn_zones = {
+            p: self._build_spawn_zone(p, self.SPAWN_RADIUS) for p in self.spawn_points
+        }
 
         # {cell: reachable destinations}, filled on demand by _reachable()
         self._reach_cache = {}
@@ -168,28 +168,30 @@ class CityModel(Model):
         if budget <= 0:
             return
 
-        # Shuffled copy so the same cells do not always get the cars first
-        zone = list(self.spawn_zone)
-        self.random.shuffle(zone)
+        # One car per corner: the corners are shuffled so the same one is not always first when the budget is smaller than the number of corners
+        corners = list(self.spawn_zones)
+        self.random.shuffle(corners)
 
         added = 0
-        for point in zone:
+        for corner in corners:
             if added >= budget:
                 break
-            cell = self.grid[point]
-            if any(isinstance(a, Car) for a in cell.agents):
-                continue
-            goals = self._reachable(point)
-            if not goals:
-                continue
-            goal = self.random.choice(goals)
-            seed = self.random.randrange(10**6)
-            path = astar(self.graph, point, goal, None, Car.ROUTE_JITTER, seed)
-            if path is None or len(path) < 2:
-                continue
-            Car(self, cell, goal, path[1:], seed)
-            added += 1
-        self.spawned += added
+            # Free cells of this corner only
+            free = [p for p in self.spawn_zones[corner]
+                    if not any(isinstance(a, Car) for a in self.grid[p].agents)]
+            self.random.shuffle(free)
+            for point in free:
+                goals = self._reachable(point)
+                if not goals:
+                    continue
+                goal = self.random.choice(goals)
+                seed = self.random.randrange(10**6)
+                path = astar(self.graph, point, goal, None, Car.ROUTE_JITTER, seed)
+                if path is None or len(path) < 2:
+                    continue
+                Car(self, self.grid[point], goal, path[1:], seed)
+                added += 1
+                break   # only one car for this corner
 
     def _find_buildings(self):
         """

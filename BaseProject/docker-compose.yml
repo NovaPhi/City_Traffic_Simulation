@@ -1,23 +1,23 @@
 services:
   backend:
-    build: ./trafficBackend
+    build: ./TrafficBackend
     ports:
       - "8585:8585"
     environment:
       MAP_FILE: city_files/2026_base.txt
     volumes:
       # The maps are outside the image: changing the map needs no rebuild
-      - ./trafficBackend/city_files:/app/city_files
-      - ./trafficBackend/logs:/app/logs
+      - ./TrafficBackend/city_files:/app/city_files
+      - ./TrafficBackend/logs:/app/logs
 
   frontend:
-    build: ./frontend
+    build: ./Frontend
     ports:
       - "5173:5173"
     environment:
       CHOKIDAR_USEPOLLING: "true"      # so Vite notices file changes on Windows / Mac
     volumes:
-      - ./frontend:/app
+      - ./Frontend:/app
       - /app/node_modules              # keeps the container's node_modules
     depends_on:
       - backend
